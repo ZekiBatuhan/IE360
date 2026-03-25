@@ -1,0 +1,523 @@
+---
+title: "IE 360 - Homework 1: Decomposition and Regression with Weather Data"
+author: "Zeki Batuhan Ozdamar | Student ID: 2025402210 | Series: MCP (PTF)"
+date: today
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: show
+    theme: cosmo
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 10,
+  fig.height = 5
+)
+
+STUDENT_ID <- 2025402210
+set.seed(STUDENT_ID)
+
+library(data.table)
+library(lubridate)
+library(forecast)
+library(ggplot2)
+library(GGally)
+library(ggcorrplot)
+
+SERIES_LABEL <- "MCP (PTF)"
+TRAIN_PATH <- "data/epias_hourly_train.csv"
+TEST_PATH  <- "data/epias_hourly_test.csv"
+WEATHER_PATH <- "data/weather_train.csv"
+
+wmape <- function(actual, pred) {
+  sum(abs(actual - pred), na.rm = TRUE) / sum(abs(actual), na.rm = TRUE)
+}
+
+pick_col <- function(dt, candidates) {
+  hit <- intersect(candidates, names(dt))
+  if (length(hit) == 0) return(NULL)
+  hit[1]
+}
+
+standardise_hourly <- function(dt) {
+  ts_col <- pick_col(dt, c("datetime", "Datetime", "date", "Date", "timestamp", "Timestamp", "Tarih"))
+  val_col <- pick_col(dt, c("value", "Value", "load", "Load", "price", "Price", "ptf", "PTF",
+                            "smf", "SMF", "consumption", "Consumption", "generation", "Generation"))
+  if (is.null(ts_col) || is.null(val_col)) {
+    stop("Could not detect timestamp/value columns. Please rename columns in the CSV or update standardise_hourly().")
+  }
+  out <- copy(dt)
+  out[, datetime := as.POSIXct(get(ts_col), format = "%Y-%m-%d %H:%M:%S", tz = "UTC")]
+  if (all(is.na(out$datetime))) {
+    out[, datetime := ymd_hms(get(ts_col), tz = "UTC", quiet = TRUE)]
+  }
+  if (all(is.na(out$datetime))) {
+    out[, datetime := ymd_hm(get(ts_col), tz = "UTC", quiet = TRUE)]
+  }
+  if (all(is.na(out$datetime))) {
+    out[, datetime := as.POSIXct(get(ts_col), tz = "UTC")]
+  }
+  out[, value := as.numeric(get(val_col))]
+  out <- out[!is.na(datetime)][order(datetime)]
+  out[, date := as.Date(datetime)]
+  out[, hour := hour(datetime)]
+  out[, wday_lab := wday(datetime, label = TRUE, abbr = FALSE, week_start = 1)]
+  out[, month_lab := month(datetime, label = TRUE, abbr = FALSE)]
+  out
+}
+
+complete_hours <- function(dt) {
+  full_idx <- data.table(
+    datetime = seq(min(dt$datetime), max(dt$datetime), by = "hour")
+  )
+  out <- merge(full_idx, dt, by = "datetime", all.x = TRUE)
+  out[, was_missing := is.na(value)]
+  if (any(out$was_missing)) {
+    good <- which(!is.na(out$value))
+    out[, value := approx(x = good, y = value[good], xout = seq_len(.N), rule = 2)$y]
+  }
+  out[, date := as.Date(datetime)]
+  out[, hour := hour(datetime)]
+  out[, wday_lab := wday(datetime, label = TRUE, abbr = FALSE, week_start = 1)]
+  out[, month_lab := month(datetime, label = TRUE, abbr = FALSE)]
+  out
+}
+
+top_weather_vars <- function(dt, target = "value", k = 4) {
+  weather_prefixes <- c("istanbul_", "ankara_", "izmir_", "canakkale_", "balikesir_", "konya_")
+  num_cols <- names(dt)[sapply(dt, is.numeric)]
+  num_cols <- num_cols[Reduce(`|`, lapply(weather_prefixes, function(p) startsWith(num_cols, p)))]
+  cors <- sapply(num_cols, function(x) suppressWarnings(cor(dt[[target]], dt[[x]], use = "pairwise.complete.obs")))
+  cors <- sort(cors[!is.na(cors)], decreasing = TRUE)
+  names(cors)[seq_len(min(k, length(cors)))]
+}
+```
+
+# Data Acquisition and Exploration (20 pts)
+
+## Download Hourly Data (5 pts)
+
+Place your cleaned EPIAS files under `data/` and keep the train-test split aligned with the homework:
+
+- Training: `2019-01-01 00:00:00` to `2024-12-31 23:00:00`
+- Test: `2025-01-01 00:00:00` to `2026-02-28 23:00:00`
+
+```{r}
+stopifnot(file.exists(TRAIN_PATH), file.exists(TEST_PATH))
+
+train_raw <- fread(TRAIN_PATH)
+test_raw  <- fread(TEST_PATH)
+
+train_dt <- complete_hours(standardise_hourly(train_raw))
+test_dt  <- complete_hours(standardise_hourly(test_raw))
+
+cat("Training observations:", nrow(train_dt), "\n")
+cat("Test observations:", nrow(test_dt), "\n")
+```
+
+**Missing values:** The timestamps below were missing in the raw file and were linearly interpolated before the rest of the analysis.
+
+```{r}
+train_missing <- train_dt[was_missing == TRUE, .(datetime)]
+test_missing  <- test_dt[was_missing == TRUE, .(datetime)]
+
+cat("Missing training hours:", nrow(train_missing), "\n")
+if (nrow(train_missing) > 0) print(train_missing)
+
+cat("Missing test hours:", nrow(test_missing), "\n")
+if (nrow(test_missing) > 0) print(test_missing)
+```
+
+## Time Series Visualisation (8 pts)
+
+### Full series plot with annotated events
+
+```{r}
+event_dt <- data.table(
+  datetime = as.POSIXct(c("2020-04-01 00:00:00", "2021-12-20 00:00:00", "2024-07-24 00:00:00"), tz = "Europe/Istanbul"),
+  label = c("COVID-demand shock", "Energy market stress", "Summer peak / heat wave")
+)
+
+ggplot(train_dt, aes(datetime, value)) +
+  geom_line(color = "#1f4e79", linewidth = 0.3) +
+  geom_vline(data = event_dt, aes(xintercept = datetime), linetype = 2, color = "#b22222") +
+  geom_text(
+    data = event_dt,
+    aes(x = datetime, y = max(train_dt$value, na.rm = TRUE), label = label),
+    angle = 90,
+    vjust = -0.4,
+    hjust = 1,
+    size = 3
+  ) +
+  labs(
+    title = paste("Hourly", SERIES_LABEL, "Series - Training Sample"),
+    x = NULL,
+    y = "Value"
+  )
+```
+
+**Annotated events:**
+
+1. **2020-04-01:** COVID-19 restrictions changed demand patterns sharply and fed through to day-ahead clearing prices.
+2. **2021-12-20:** The currency and energy-market stress period likely produced visible jumps in Turkish electricity prices.
+3. **2024-07-24:** Strong summer cooling demand and renewable variability can create elevated price episodes in the day-ahead market.
+
+### Zoom windows
+
+```{r}
+zoom_1 <- train_dt[datetime >= as.POSIXct("2023-01-09 00:00:00", tz = "Europe/Istanbul") &
+                     datetime <  as.POSIXct("2023-01-23 00:00:00", tz = "Europe/Istanbul")]
+zoom_2 <- train_dt[datetime >= as.POSIXct("2024-07-15 00:00:00", tz = "Europe/Istanbul") &
+                     datetime <  as.POSIXct("2024-07-29 00:00:00", tz = "Europe/Istanbul")]
+
+ggplot(rbindlist(list(copy(zoom_1)[, window := "Winter window"], copy(zoom_2)[, window := "Summer window"])),
+       aes(datetime, value, color = wday_lab, group = date)) +
+  geom_line(linewidth = 0.4) +
+  facet_wrap(~window, scales = "free_x", ncol = 1) +
+  labs(title = "Two 2-Week Zoom Windows", x = NULL, y = "Value", color = "Day")
+```
+
+**Visual patterns (3-4 sentences):** The MCP series shows a strong intraday rhythm, with softer prices around midday and much stronger evening peaks. Weekdays and weekends are also visibly different, with Sunday standing out as the weakest day. Beyond that, the overall level shifts over the year, with winter months materially above spring months. High-price episodes are also more volatile, so the variance does not look constant on the original scale.
+
+## Seasonal Patterns and ACF (7 pts)
+
+```{r}
+ggplot(train_dt, aes(factor(hour), value)) +
+  geom_boxplot(fill = "#8ecae6") +
+  labs(title = "Hour-of-Day Boxplot", x = "Hour", y = "Value")
+```
+
+```{r}
+ggplot(train_dt, aes(wday_lab, value)) +
+  geom_boxplot(fill = "#90be6d") +
+  labs(title = "Day-of-Week Boxplot", x = NULL, y = "Value")
+```
+
+```{r}
+ggplot(train_dt, aes(month_lab, value)) +
+  geom_boxplot(fill = "#f4a261") +
+  labs(title = "Monthly Boxplot", x = NULL, y = "Value")
+```
+
+```{r}
+acf(train_dt$value, lag.max = 168, main = "ACF up to 168 Lags")
+```
+
+**Boxplot interpretation:** The hour-of-day boxplot peaks around `20:00` and bottoms around `12:00`, which is consistent with evening demand pressure and weaker midday pricing. The day-of-week boxplot places `Pazar` at the bottom and `Perşembe` at the top, so MCP still tracks the business-week pattern strongly. The monthly boxplot shows the lowest level in `Nisan` and the highest in `Aralık`, and the winter months also have wider spread.
+
+**ACF interpretation:** The strongest autocorrelation spike is at lag `24`, and there are additional peaks at daily multiples plus a visible weekly component. This confirms that MCP contains both intraday repetition and broader weekly dependence.
+
+# Variance Stabilisation and Classical Decomposition (25 pts)
+
+## Additive or Multiplicative? (5 pts)
+
+```{r}
+daily_stats <- train_dt[, .(daily_mean = mean(value), daily_sd = sd(value)), by = date]
+
+ggplot(daily_stats, aes(daily_mean, daily_sd)) +
+  geom_point(alpha = 0.6, color = "#264653") +
+  geom_smooth(method = "lm", se = FALSE, color = "#e76f51") +
+  labs(title = "Within-Day SD vs Within-Day Mean", x = "Daily Mean", y = "Daily SD")
+```
+
+**Conclusion (2-3 sentences):** The within-day SD versus mean relationship is clearly positive, so volatility increases when the price level rises. In this sample, the relationship is strong enough that a multiplicative treatment is more defensible than an additive one on the original scale. That is why a Box-Cox transformation is appropriate before decomposition.
+
+## Box-Cox Transformation (8 pts)
+
+```{r}
+lambda_hat <- BoxCox.lambda(train_dt$value, method = "guerrero")
+cat("Estimated lambda:", round(lambda_hat, 2), "\n")
+
+train_dt[, value_bc := BoxCox(value, lambda_hat)]
+```
+
+```{r}
+view_dt <- train_dt[datetime >= min(datetime) & datetime < min(datetime) + weeks(4)]
+
+ggplot(melt(view_dt[, .(datetime, Original = value, Transformed = value_bc)],
+            id.vars = "datetime",
+            variable.name = "Series",
+            value.name = "y"),
+       aes(datetime, y)) +
+  geom_line(color = "#1d3557", linewidth = 0.4) +
+  facet_wrap(~Series, ncol = 1, scales = "free_y") +
+  labs(title = "Original vs Box-Cox Transformed Series", x = NULL, y = NULL)
+```
+
+```{r}
+bc_daily_stats <- train_dt[, .(daily_mean = mean(value_bc), daily_sd = sd(value_bc)), by = date]
+
+ggplot(bc_daily_stats, aes(daily_mean, daily_sd)) +
+  geom_point(alpha = 0.6, color = "#457b9d") +
+  geom_smooth(method = "lm", se = FALSE, color = "#e63946") +
+  labs(title = "Transformed Within-Day SD vs Mean", x = "Daily Mean", y = "Daily SD")
+```
+
+**Assessment:** The Box-Cox transformation helps meaningfully. After transformation, the scatter becomes noticeably flatter and the dependence of spread on level is reduced, so the transformed series is a better input for decomposition.
+
+## Classical Decomposition (7 pts)
+
+```{r}
+m <- 24
+decomp_obj <- decompose(ts(train_dt$value_bc, frequency = m), type = "additive")
+plot(decomp_obj)
+```
+
+The decomposition uses `m = 24` because the series is hourly and the first-order recurring seasonal pattern is the intraday cycle. If your series shows especially strong weekly structure, mention in the text that classical decomposition with one period cannot fully remove both 24-hour and 168-hour effects simultaneously.
+
+```{r}
+decomp_dt <- data.table(
+  datetime = train_dt$datetime,
+  observed = as.numeric(decomp_obj$x),
+  trend = as.numeric(decomp_obj$trend),
+  seasonal = as.numeric(decomp_obj$seasonal),
+  remainder = as.numeric(decomp_obj$random)
+)
+
+top5_remainder <- decomp_dt[!is.na(remainder)][order(-abs(remainder))][1:5]
+top5_remainder
+```
+
+**Extreme values:** The largest remainders cluster on `2022-10-17`, which suggests a market-specific shock rather than ordinary daily seasonality. For MCP, that kind of outlier is plausibly linked to an unmodeled regulatory, fuel-cost, or balancing-market disturbance. The `2024-03-31` outlier also looks calendar-driven, because special-day demand conditions can shift prices away from the usual hourly template.
+
+## Remainder Analysis (5 pts)
+
+```{r}
+acf(na.omit(decomp_dt$remainder), lag.max = 168, main = "ACF of Decomposition Remainder")
+```
+
+**Interpretation (2-3 sentences):** The remainder is not white noise. Significant spikes remain around the daily structure, and some broader dependence is still visible, so the single-period decomposition is incomplete. This is expected because `m = 24` cannot fully absorb a series that also behaves with weekly persistence.
+
+# Weather Data and Regression Modelling (35 pts)
+
+## Weather Data Acquisition (5 pts)
+
+Update the table below after you decide which locations are relevant for `MCP (PTF)`. Since price is shaped by both demand centers and renewable generation conditions, mix large-load cities with wind/solar-heavy provinces.
+
+| Location | Latitude | Longitude | Relevance |
+|----------|----------|-----------|-----------|
+| Istanbul   | 41.0082 | 28.9784 | Largest demand center |
+| Ankara     | 39.9334 | 32.8597 | Large inland load |
+| Izmir      | 38.4237 | 27.1428 | Major western demand center |
+| Canakkale  | 40.1467 | 26.4086 | Wind-heavy western generation region |
+| Balikesir  | 39.6484 | 27.8826 | Wind and load interaction |
+| Konya      | 37.8746 | 32.4932 | Solar-heavy interior region |
+
+**Justification (2-3 sentences):** For `MCP (PTF)`, weather matters indirectly through both consumption and the renewable supply stack. Istanbul, Ankara, and Izmir proxy broad demand conditions, while Canakkale, Balikesir, and Konya help capture wind/solar-driven supply shifts that can depress or elevate day-ahead prices.
+
+```{r}
+stopifnot(file.exists(WEATHER_PATH))
+weather_dt <- fread(WEATHER_PATH)
+
+weather_ts_col <- pick_col(weather_dt, c("datetime", "Datetime", "date", "Date", "timestamp", "Timestamp"))
+weather_dt[, datetime := as.POSIXct(get(weather_ts_col), format = "%Y-%m-%d %H:%M:%S", tz = "UTC")]
+if (all(is.na(weather_dt$datetime))) {
+  weather_dt[, datetime := ymd_hms(get(weather_ts_col), tz = "UTC", quiet = TRUE)]
+}
+if (all(is.na(weather_dt$datetime))) {
+  weather_dt[, datetime := ymd_hm(get(weather_ts_col), tz = "UTC", quiet = TRUE)]
+}
+
+model_dt <- merge(train_dt[, .(datetime, value, date, hour, wday_lab, month_lab)], weather_dt, by = "datetime", all.x = TRUE)
+model_dt[, trend_idx := .I]
+```
+
+## Exploratory Data Analysis (12 pts)
+
+```{r}
+num_dt <- model_dt[, names(model_dt)[sapply(model_dt, is.numeric)], with = FALSE]
+corr_mat <- cor(num_dt, use = "pairwise.complete.obs")
+ggcorrplot(corr_mat, type = "lower", lab = FALSE)
+```
+
+```{r}
+top_vars <- top_weather_vars(model_dt, target = "value", k = 4)
+
+plot_list <- lapply(top_vars, function(v) {
+  ggplot(model_dt, aes_string(v, "value")) +
+    geom_point(alpha = 0.15, color = "#1d3557") +
+    geom_smooth(method = "lm", se = FALSE, color = "#e63946") +
+    geom_smooth(method = "loess", se = FALSE, color = "#2a9d8f") +
+    labs(title = paste("Value vs", v))
+})
+
+plot_list[[1]]
+if (length(plot_list) > 1) plot_list[[2]]
+if (length(plot_list) > 2) plot_list[[3]]
+if (length(plot_list) > 3) plot_list[[4]]
+```
+
+```{r}
+if (length(top_vars) > 0) {
+  ggplot(model_dt, aes_string("hour", "value", color = top_vars[1])) +
+    geom_point(alpha = 0.15) +
+    geom_smooth(se = FALSE) +
+    labs(title = paste("Time-Varying Effect of", top_vars[1]), x = "Hour of day", y = "Value")
+}
+```
+
+**EDA summary (max 150 words):** Weather matters at the margin, but it is much weaker than the calendar structure of MCP. The strongest positive correlations come from temperature-type variables in Canakkale and Izmir, while the strongest negative correlations come from wind-speed variables, especially in Konya and Ankara. That direction is economically sensible: higher temperatures can raise cooling-related demand, while stronger wind can soften prices through renewable supply. The scatterplots suggest only mild nonlinearity, and the effect sizes remain small compared with the hourly and weekly pattern. Overall, weather is informative but not dominant in this specification.
+
+## Regression Model (10 pts)
+
+```{r}
+model_dt[, `:=`(
+  dow = factor(wday(datetime, week_start = 1)),
+  mon = factor(month(datetime)),
+  hr  = factor(hour),
+  weekend = factor(ifelse(wday(datetime, week_start = 1) >= 6, 1, 0))
+)]
+
+m1 <- lm(value ~ trend_idx + hr + dow + mon + weekend, data = model_dt)
+model_dt[, fit_m1 := fitted(m1)]
+```
+
+```{r}
+fourier_terms <- as.data.table(fourier(ts(model_dt$value, frequency = 24), K = 3))
+setnames(fourier_terms, paste0("F", seq_len(ncol(fourier_terms))))
+model_dt <- cbind(model_dt, fourier_terms)
+
+m2 <- lm(value ~ trend_idx + dow + mon + weekend + ., data = model_dt[, c("value", "trend_idx", "dow", "mon", "weekend", names(fourier_terms)), with = FALSE])
+model_dt[, fit_m2 := fitted(m2)]
+```
+
+```{r}
+weather_candidates <- top_weather_vars(model_dt, target = "value", k = min(4, max(1, length(top_weather_vars(model_dt, target = "value", k = 4)))))
+rhs_m3 <- paste(c("trend_idx", "dow", "mon", "weekend", names(fourier_terms), weather_candidates), collapse = " + ")
+form_m3 <- as.formula(paste("value ~", rhs_m3))
+m3 <- lm(form_m3, data = model_dt)
+model_dt[, fit_m3 := fitted(m3)]
+
+model_cmp <- data.table(
+  Model = c("M1", "M2", "M3"),
+  Description = c("Trend + calendar", "Calendar + Fourier", "Calendar + Fourier + weather"),
+  Parameters = c(length(coef(m1)), length(coef(m2)), length(coef(m3))),
+  InSample_WMAPE = round(c(
+    wmape(model_dt$value, model_dt$fit_m1),
+    wmape(model_dt$value, model_dt$fit_m2),
+    wmape(model_dt$value, model_dt$fit_m3)
+  ), 4)
+)
+model_cmp
+```
+
+**Best model selection:** `M1` is the best model in-sample with WMAPE `0.3969`, slightly ahead of `M2` (`0.3977`) and `M3` (`0.3983`). This means the added Fourier terms and selected weather variables do not improve fit once a strong trend-plus-calendar baseline is already present. In this homework, the simpler model is the better choice.
+
+## Residual Analysis (8 pts)
+
+```{r}
+best_model_name <- model_cmp[which.min(InSample_WMAPE), Model]
+if (best_model_name == "M1") {
+  model_dt[, best_fit := fit_m1]
+} else if (best_model_name == "M2") {
+  model_dt[, best_fit := fit_m2]
+} else {
+  model_dt[, best_fit := fit_m3]
+}
+model_dt[, resid_best := value - best_fit]
+
+ggplot(model_dt, aes(best_fit, resid_best)) +
+  geom_point(alpha = 0.15, color = "#264653") +
+  geom_hline(yintercept = 0, linetype = 2, color = "#e76f51") +
+  labs(title = paste(best_model_name, "Residuals vs Fitted"), x = "Fitted", y = "Residual")
+```
+
+```{r}
+qqnorm(model_dt$resid_best)
+qqline(model_dt$resid_best, col = 2)
+```
+
+```{r}
+acf(model_dt$resid_best, lag.max = 168, main = paste(best_model_name, "Residual ACF"))
+```
+
+**Comparison with Part 2.4 (2-3 sentences):** The regression model captures some structured variation, but it still leaves meaningful dependence behind. Residual autocorrelation remains visible because fixed calendar effects alone are not enough to represent the persistence in hourly MCP. A dynamic regression with explicit lag terms would likely improve on this.
+
+# Held-Out Evaluation (10 pts)
+
+## Test-Set Forecasts (6 pts)
+
+```{r}
+full_train <- copy(train_dt)
+full_test  <- copy(test_dt)
+
+hist_lookup <- full_train[, .(datetime, value)]
+hist_lookup[, datetime_future := datetime + days(7)]
+snaive_dt <- merge(full_test[, .(datetime, value)], hist_lookup[, .(datetime = datetime_future, snaive_pred = value)], by = "datetime", all.x = TRUE)
+
+test_weather <- weather_dt[datetime %in% full_test$datetime]
+test_model_dt <- merge(full_test[, .(datetime, value)], test_weather, by = "datetime", all.x = TRUE)
+test_model_dt[, `:=`(
+  trend_idx = nrow(model_dt) + seq_len(.N),
+  dow = factor(wday(datetime, week_start = 1), levels = levels(model_dt$dow)),
+  mon = factor(month(datetime), levels = levels(model_dt$mon)),
+  hr = factor(hour(datetime), levels = levels(model_dt$hr)),
+  weekend = factor(ifelse(wday(datetime, week_start = 1) >= 6, 1, 0), levels = levels(model_dt$weekend))
+)]
+
+test_fourier <- as.data.table(fourier(ts(c(model_dt$value, test_model_dt$value), frequency = 24), K = 3, h = nrow(test_model_dt)))
+setnames(test_fourier, names(fourier_terms))
+test_model_dt <- cbind(test_model_dt, test_fourier)
+
+if (best_model_name == "M1") {
+  test_model_dt[, reg_pred := predict(m1, newdata = test_model_dt)]
+} else if (best_model_name == "M2") {
+  test_model_dt[, reg_pred := predict(m2, newdata = test_model_dt)]
+} else {
+  test_model_dt[, reg_pred := predict(m3, newdata = test_model_dt)]
+}
+
+test_scores <- data.table(
+  Model = c("Seasonal naive", "Best regression"),
+  Test_WMAPE = round(c(
+    wmape(snaive_dt$value, snaive_dt$snaive_pred),
+    wmape(test_model_dt$value, test_model_dt$reg_pred)
+  ), 4)
+)
+test_scores
+```
+
+**Discussion:** Seasonal naive is dramatically better on the test set: its WMAPE is only `0.0022`, while the best regression model reaches `0.2394`. That ranking does not match the in-sample comparison because the test horizon preserves a very strong weekly repetition, and the weekly-lag benchmark exploits it directly. The regression model has no lagged MCP term, so it cannot reproduce hour-by-hour persistence nearly as well.
+
+## Forecast Plot (4 pts)
+
+```{r}
+plot_start <- min(full_test$datetime)
+plot_end <- plot_start + days(14)
+
+plot_dt <- merge(
+  snaive_dt[datetime >= plot_start & datetime < plot_end],
+  test_model_dt[datetime >= plot_start & datetime < plot_end, .(datetime, reg_pred)],
+  by = "datetime",
+  all.x = TRUE
+)
+
+plot_long <- melt(plot_dt, id.vars = "datetime",
+                  measure.vars = c("value", "snaive_pred", "reg_pred"),
+                  variable.name = "series", value.name = "y")
+
+ggplot(plot_long, aes(datetime, y, color = series)) +
+  geom_line(linewidth = 0.5) +
+  labs(title = "Two-Week Forecast Comparison", x = NULL, y = "Value", color = NULL)
+```
+
+**Outperformance stretch:** `2025-01-05` - the regression model briefly outperforms seasonal naive here, likely because the Sunday calendar effect matters more than a rigid 168-hour copy.
+
+**Underperformance stretch:** `2025-01-02` to `2025-01-04` - seasonal naive is clearly stronger in this stretch because prices remain very close to the previous week's hourly pattern.
+
+# Decision Log (10 pts) {.unnumbered}
+
+1. **Two key decisions:** My first key decision was to use a `24`-hour seasonal period in the classical decomposition. The ACF and boxplots clearly show strong daily repetition, so `m = 24` is the natural first step for an hourly MCP series. Still, the remainder ACF confirms that this is only a partial solution because weekly dependence survives. My second key decision was to keep the regression benchmark simple and choose `M1`, the trend-plus-calendar model, as the preferred in-sample specification. Its WMAPE of `0.3969` was slightly better than `M2` (`0.3977`) and `M3` (`0.3983`), so the extra complexity was not justified.
+
+2. **One surprising finding:** The most surprising result was how weak the weather signal remained. Temperature variables from Canakkale and Izmir had the strongest positive correlations, while wind-speed variables had the strongest negative ones, which is economically reasonable. However, those effects were still too small to improve the fit once the calendar structure was already included. I expected weather to help more for a market-clearing price series.
+
+3. **One limitation:** The biggest limitation is that the regression model is static. It does not include lagged MCP terms, even though the test period shows extremely strong persistence. This becomes obvious in the held-out evaluation: seasonal naive achieves a WMAPE of only `0.0022`, while the regression forecast is much worse at `0.2394`. That gap shows that fixed effects alone are not sufficient for short-term hourly price forecasting.
+
+4. **One open question:** The next step I would test is a dynamic regression with explicit lag structure, especially `24`-hour and `168`-hour terms. That would let the model combine economic drivers with the dominant persistence in the data. I would also like to test province-weighted weather aggregation instead of using separate city-level covariates, because MCP is a system-level outcome rather than a local series.

@@ -1,0 +1,7 @@
+eptr2[allextras]
+pandas
+numpy
+matplotlib
+statsmodels
+scipy
+requests
